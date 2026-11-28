@@ -19,6 +19,13 @@ import { MobileMenuButton } from "@/components/dashboard/MobileMenuButton";
 import { SidebarOverlay } from "@/components/dashboard/SidebarOverlay";
 import toast from "react-hot-toast";
 
+// Define the return type for speed test
+interface SpeedTestResults {
+  downloadSpeed: number;
+  uploadSpeed: number;
+  ping: number;
+}
+
 export default function Dashboard() {
   const router = useRouter();
   const { user, loading, signOut } = useAuth();
@@ -31,11 +38,14 @@ export default function Dashboard() {
   const [consoleHeight, setConsoleHeight] = useState(320);
   const [isResizing, setIsResizing] = useState(false);
   const [isMounted, setIsMounted] = useState(false);
+  const [isInitialized, setIsInitialized] = useState(false);
+  const [initError, setInitError] = useState<string | null>(null);
 
   // Refs
   const canvasRef = useRef<HTMLDivElement>(null);
-  const resizeRef = useRef<HTMLDivElement>(null);
   const sidebarRef = useRef<HTMLDivElement>(null);
+  const statsUpdateInterval = useRef<NodeJS.Timeout | null>(null);
+  const isInitializing = useRef(false);
 
   // Custom Hooks
   const {
@@ -105,10 +115,9 @@ export default function Dashboard() {
     setIsSidebarOpen(false);
   }, []);
 
-  // Handle item added from sidebar (close sidebar on mobile)
+  // Handle item added from sidebar
   const handleSidebarItemAdded = useCallback(() => {
     if (isMobile) {
-      // Small delay to allow the toast notification to appear
       setTimeout(() => {
         setIsSidebarOpen(false);
       }, 300);
@@ -122,27 +131,112 @@ export default function Dashboard() {
     }
   }, [user, loading, router]);
 
-  // Initialize dashboard
+  // Set mounted state
+  useEffect(() => {
+    setIsMounted(true);
+    return () => {
+      setIsMounted(false);
+    };
+  }, []);
+
+  // Initialize dashboard with real data
   useEffect(() => {
     const initializeDashboard = async () => {
-      if (!isMounted && user) {
-        setIsMounted(true);
-        try {
-          await Promise.all([
-            getLocalNetworkInfo(),
-            getPublicIPInfo(),
-            getDNSServers(),
-          ]);
-          toast.success("Dashboard initialized successfully");
-        } catch (error) {
-          console.error("Dashboard initialization error:", error);
-          toast.error("Failed to initialize dashboard");
+      // Prevent multiple initializations
+      if (isInitializing.current) return;
+      if (!user) return;
+      if (isInitialized) return;
+      if (!isMounted) return;
+
+      isInitializing.current = true;
+
+      try {
+        toast.loading("Initializing dashboard...", { id: "init-toast" });
+
+        // Fetch all network info in parallel with error handling
+        const results = await Promise.allSettled([
+          getLocalNetworkInfo(),
+          getPublicIPInfo(),
+          getDNSServers(),
+        ]);
+
+        // Check if any failed
+        const failures = results.filter((r) => r.status === "rejected");
+        if (failures.length > 0) {
+          console.warn(
+            `${failures.length} initialization tasks failed:`,
+            failures,
+          );
+          toast.error(`Some network features may be unavailable`, {
+            id: "init-toast",
+          });
+        } else {
+          toast.success("Dashboard initialized successfully", {
+            id: "init-toast",
+          });
         }
+
+        setIsInitialized(true);
+        setInitError(null);
+
+        // Log success to console
+        console.log("✅ Dashboard initialized successfully");
+      } catch (error) {
+        console.error("Dashboard initialization error:", error);
+        setInitError(error instanceof Error ? error.message : "Unknown error");
+        toast.error("Failed to initialize dashboard", { id: "init-toast" });
+        // Still set initialized to true to show the dashboard
+        setIsInitialized(true);
+      } finally {
+        isInitializing.current = false;
       }
     };
 
     initializeDashboard();
-  }, [isMounted, user, getLocalNetworkInfo, getPublicIPInfo, getDNSServers]);
+
+    // Cleanup function
+    return () => {
+      if (statsUpdateInterval.current) {
+        clearInterval(statsUpdateInterval.current);
+        statsUpdateInterval.current = null;
+      }
+    };
+  }, [
+    isMounted,
+    user,
+    isInitialized,
+    getLocalNetworkInfo,
+    getPublicIPInfo,
+    getDNSServers,
+  ]);
+
+  // Auto-refresh network stats in real-time (every 30 seconds)
+  useEffect(() => {
+    if (!isInitialized || !user) return;
+
+    // Initial refresh
+    refreshStats();
+
+    // Set up interval for auto-refresh
+    statsUpdateInterval.current = setInterval(async () => {
+      try {
+        await refreshStats();
+        // Only log if stats changed significantly
+        if (networkStats.pingLatency && networkStats.pingLatency > 0) {
+          console.debug(`📊 Stats updated: Ping=${networkStats.pingLatency}ms`);
+        }
+      } catch (error) {
+        console.error("Auto-refresh failed:", error);
+      }
+    }, 30000); // Update every 30 seconds
+
+    return () => {
+      if (statsUpdateInterval.current) {
+        clearInterval(statsUpdateInterval.current);
+        statsUpdateInterval.current = null;
+      }
+    };
+  }, [isInitialized, refreshStats, networkStats.pingLatency, user]);
 
   // Check if device is mobile
   useEffect(() => {
@@ -262,29 +356,55 @@ export default function Dashboard() {
     }
   };
 
-  // Speed test for UI - returns void
-  const handleSpeedTest = useCallback(async () => {
-    try {
-      await measureInternetSpeed();
-      toast.success("Speed test completed!");
-    } catch (error) {
-      console.error("Speed test error:", error);
-      toast.error("Speed test failed");
-      throw error;
-    }
-  }, [measureInternetSpeed]);
+  // Speed test for console - returns SpeedTestResults | null
+  const handleSpeedTestForConsole =
+    useCallback(async (): Promise<SpeedTestResults | null> => {
+      try {
+        const results = await measureInternetSpeed();
 
-  // Speed test for console - returns results
-  const handleSpeedTestForConsole = useCallback(async () => {
+        if (!results) {
+          toast.error("Speed test returned no results");
+          return null;
+        }
+
+        return {
+          downloadSpeed: results.downloadSpeed,
+          uploadSpeed: results.uploadSpeed,
+          ping: results.ping || networkStats.pingLatency || 0,
+        };
+      } catch (error) {
+        console.error("Speed test error:", error);
+        toast.error("Speed test failed");
+        return null;
+      }
+    }, [measureInternetSpeed, networkStats.pingLatency]);
+
+  // Speed test for UI - returns Promise<SpeedTestResults>
+  const handleSpeedTest = useCallback(async (): Promise<SpeedTestResults> => {
     try {
       const results = await measureInternetSpeed();
-      return results;
+
+      if (!results) {
+        throw new Error("Speed test returned no results");
+      }
+
+      // Show success toast
+      toast.success(
+        `Speed test complete: ${results.downloadSpeed.toFixed(1)} Mbps ↓, ${results.uploadSpeed.toFixed(1)} Mbps ↑`,
+        { duration: 5000 },
+      );
+
+      return {
+        downloadSpeed: results.downloadSpeed,
+        uploadSpeed: results.uploadSpeed,
+        ping: results.ping || networkStats.pingLatency || 0,
+      };
     } catch (error) {
       console.error("Speed test error:", error);
       toast.error("Speed test failed");
       throw error;
     }
-  }, [measureInternetSpeed]);
+  }, [measureInternetSpeed, networkStats.pingLatency]);
 
   // Wrap command handler with speed test
   const handleCommandWithSpeedTest = useCallback(
@@ -294,7 +414,7 @@ export default function Dashboard() {
     [handleConsoleCommand, handleSpeedTestForConsole],
   );
 
-  // Show loading state
+  // Show loading state - FIXED: Show loading until both auth and initialization are complete
   if (loading || !isMounted) {
     return <LoadingSpinner />;
   }
@@ -302,6 +422,21 @@ export default function Dashboard() {
   // Don't render if not authenticated
   if (!user) {
     return null;
+  }
+
+  // Show a minimal loading state while initializing (but not a full page spinner)
+  if (!isInitialized) {
+    return (
+      <div className="h-screen w-full bg-[#0B0F19] flex items-center justify-center">
+        <div className="text-center">
+          <div className="animate-spin rounded-full h-12 w-12 border-t-2 border-b-2 border-[#00A5E0] mx-auto mb-4"></div>
+          <p className="text-gray-400">Initializing dashboard...</p>
+          {initError && (
+            <p className="text-red-400 text-sm mt-2">Error: {initError}</p>
+          )}
+        </div>
+      </div>
+    );
   }
 
   return (
@@ -327,6 +462,12 @@ export default function Dashboard() {
               secondary: "#fff",
             },
           },
+          loading: {
+            iconTheme: {
+              primary: "#3B82F6",
+              secondary: "#fff",
+            },
+          },
         }}
       />
       <div className="flex h-screen w-full bg-[#0B0F19] text-white overflow-hidden">
@@ -339,7 +480,7 @@ export default function Dashboard() {
           onClose={closeSidebar}
         />
 
-        {/* Sidebar - Pass isMobile and onItemAdded */}
+        {/* Sidebar */}
         <div
           id="sidebar"
           ref={sidebarRef}
@@ -372,7 +513,7 @@ export default function Dashboard() {
             onLogout={handleLogout}
           />
 
-          {/* Canvas - Pass isMobile prop */}
+          {/* Canvas */}
           <div ref={canvasRef} className="flex-1 min-h-0 relative">
             <ReactFlowProvider>
               <NetworkCanvas isMobile={isMobile} />
