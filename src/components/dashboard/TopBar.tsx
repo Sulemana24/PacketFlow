@@ -6,13 +6,19 @@ import { UserProfile } from "./UserProfile";
 import { User as FirebaseUser } from "firebase/auth";
 import { NetworkStatsData } from "./NetworkStats";
 
+interface SpeedTestResults {
+  downloadSpeed: number;
+  uploadSpeed: number;
+  ping: number;
+}
+
 interface TopBarProps {
   user: FirebaseUser | null;
   networkStats: NetworkStatsData;
   isConsoleOpen: boolean;
   onConsoleToggle: () => void;
   onRefreshStats: () => Promise<void>;
-  onSpeedTest: () => Promise<void>;
+  onSpeedTest: () => Promise<SpeedTestResults>;
   isMeasuringSpeed: boolean;
   onLogout: () => Promise<void>;
 }
